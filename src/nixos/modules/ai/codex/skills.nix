@@ -51,6 +51,8 @@
         home.file = {
           "${codexConfigDir}/skills/clj-code-review".source =
             config.lib.clj.linkDotfile "src/nixos/modules/ai/codex/skills/clj-code-review";
+          "${codexConfigDir}/skills/clj-engineering-principles".source =
+            config.lib.clj.linkDotfile "src/nixos/modules/ai/codex/skills/clj-engineering-principles";
           "${codexConfigDir}/skills/clj-implement-review-loop".source =
             config.lib.clj.linkDotfile "src/nixos/modules/ai/codex/skills/clj-implement-review-loop";
         };
