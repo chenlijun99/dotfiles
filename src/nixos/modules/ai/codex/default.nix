@@ -88,8 +88,8 @@
       configDir = if config.home.preferXdgDirectories then "${config.xdg.configHome}/codex" else ".codex";
       fileKey = "${configDir}/config.toml";
       agentsMdKey = "${configDir}/AGENTS.md";
-      configFile =
-        if lib.hasPrefix "/" configDir then fileKey else "${config.home.homeDirectory}/${fileKey}";
+      homePath = key: if lib.hasPrefix "/" key then key else "${config.home.homeDirectory}/${key}";
+      configFile = homePath fileKey;
       tomlFormat = pkgs.formats.toml { };
       profileConfigs = lib.mapAttrsToList (
         name: settings:
@@ -99,10 +99,56 @@
         {
           inherit key;
           static = tomlFormat.generate "codex-${name}-config" settings;
-          output = if lib.hasPrefix "/" key then key else "${config.home.homeDirectory}/${key}";
+          output = homePath key;
         }
       ) (config.programs.codex.profiles or { });
       hasProfiles = profileConfigs != [ ];
+      roleDefinitions = {
+        implementer = {
+          name = "implementer";
+          description = "Implementation delegate. Own the code and tests for the assigned task, then report changes, checks and limitations.";
+          developer_instructions = ''
+            Implement the assigned task and its tests. Follow the applicable repository guidance and shared engineering principles. Keep the change focused. Report what changed, what you verified and any known limitations before pausing for review.
+          '';
+        };
+        reviewer = {
+          name = "reviewer";
+          description = "Independent code reviewer. Examine the assigned change without editing it and prove defects against source or a run.";
+          developer_instructions = ''
+            Review the assigned change as an independent reviewer. Do not edit the implementation. Read the requested review skill, scope and repository guidance. Try to break the change and require concrete evidence for every defect. Distinguish proven findings from unverified concerns.
+          '';
+        };
+        reviewer-secondary = {
+          name = "reviewer-secondary";
+          description = "Second independent reviewer for complex or high-risk changes. Use the same scope as the primary reviewer.";
+          developer_instructions = ''
+            Review the assigned change independently as a second reviewer. Do not edit the implementation. Use the same scope and intent as the primary reviewer. Try to break the change and require concrete evidence for every defect. Report findings that the primary reviewer may miss, and distinguish proven findings from unverified concerns.
+          '';
+        };
+      };
+      roleAgents = lib.mapAttrs (
+        name: spec:
+        let
+          role = cfg.agentRoles.${name};
+        in
+        spec
+        // {
+          inherit (role) model model_reasoning_effort;
+        }
+      ) roleDefinitions;
+      configuredRoleAgents = lib.filterAttrs (_name: agent: agent.model != null) roleAgents;
+      allAgents = cfg.agents // configuredRoleAgents;
+      agentFiles = lib.mapAttrs' (
+        name: agent:
+        let
+          key = "${configDir}/agents/${name}.toml";
+        in
+        lib.nameValuePair key {
+          source = tomlFormat.generate "codex-agent-${name}.toml" agent;
+          output = homePath key;
+        }
+      ) allAgents;
+      hasAgentFiles = agentFiles != { };
       # Only run the writable-config machinery when there is an actual static
       # config to seed; otherwise `config.home.file."${fileKey}".source` (which
       # has no default in home-manager) must not be evaluated.
@@ -117,6 +163,76 @@
           type = lib.types.path;
           default = config.lib.clj.linkDotfile "src/nixos/modules/ai/codex/AGENTS.md";
           description = "Global AGENTS.md installed for Codex and allowed by the nono sandbox.";
+        };
+        agents = lib.mkOption {
+          type = lib.types.attrsOf tomlFormat.type;
+          default = { };
+          description = ''
+            Custom Codex subagents written to `CODEX_HOME/agents/<name>.toml`.
+            Each value uses the Codex custom-agent schema.
+          '';
+        };
+        agentRoles = lib.mkOption {
+          type = lib.types.submodule {
+            options = {
+              implementer = lib.mkOption {
+                type = lib.types.submodule {
+                  options = {
+                    model = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                      description = "Model for the implementation delegate.";
+                    };
+                    model_reasoning_effort = lib.mkOption {
+                      type = lib.types.str;
+                      default = "high";
+                      description = "Reasoning effort for the implementation delegate.";
+                    };
+                  };
+                };
+                default = { };
+              };
+              reviewer = lib.mkOption {
+                type = lib.types.submodule {
+                  options = {
+                    model = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                      description = "Model for the primary reviewer.";
+                    };
+                    model_reasoning_effort = lib.mkOption {
+                      type = lib.types.str;
+                      default = "high";
+                      description = "Reasoning effort for the primary reviewer.";
+                    };
+                  };
+                };
+                default = { };
+              };
+              reviewer-secondary = lib.mkOption {
+                type = lib.types.submodule {
+                  options = {
+                    model = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                      description = "Model for the secondary reviewer. Leave null to omit this agent.";
+                    };
+                    model_reasoning_effort = lib.mkOption {
+                      type = lib.types.str;
+                      default = "high";
+                      description = "Reasoning effort for the secondary reviewer.";
+                    };
+                  };
+                };
+                default = { };
+              };
+            };
+          };
+          default = { };
+          description = ''
+            Shared role presets for the implementation and review skills.
+            The module supplies names and instructions; hosts supply models.
+          '';
         };
         nono = {
           enable = lib.mkEnableOption "the nono-sandboxed Codex launcher" // {
@@ -137,6 +253,21 @@
       };
 
       config = lib.mkIf cfg.enable {
+        assertions = [
+          {
+            assertion = cfg.agentRoles.implementer.model != null;
+            message = "Set clj.programs.codex.agentRoles.implementer.model.";
+          }
+          {
+            assertion = cfg.agentRoles.reviewer.model != null;
+            message = "Set clj.programs.codex.agentRoles.reviewer.model.";
+          }
+          {
+            assertion = (builtins.intersectAttrs cfg.agents configuredRoleAgents) == { };
+            message = "clj.programs.codex.agents and agentRoles define the same agent name.";
+          }
+        ];
+
         # Persist the whole codex home so auth.json, logs, and the writable
         # config.toml (state) survive reboots on impermanence-based systems.
         home.persistence.${config.clj.impermanence.persistDir} = {
@@ -172,7 +303,8 @@
         // lib.listToAttrs (map (profile: lib.nameValuePair profile.key { enable = false; }) profileConfigs)
         // {
           ${agentsMdKey}.source = agentsMdSource;
-        };
+        }
+        // lib.mapAttrs (_: _: { enable = false; }) agentFiles;
 
         # Shared TUI defaults (machines can override via `lib.mkForce`-style
         # settings, or just set `settings.tui.*` themselves).
@@ -237,6 +369,22 @@
                 --static ${lib.escapeShellArg profile.static} \
                 --output ${lib.escapeShellArg profile.output}
             '') profileConfigs
+          )
+        );
+
+        # Codex opens agent role files with O_NOFOLLOW, so Home Manager's store
+        # symlinks make every custom agent unavailable. Install plain copies
+        # after link generation has removed the disabled symlink entries.
+        home.activation.codexAgentFiles = lib.mkIf hasAgentFiles (
+          lib.hm.dag.entryAfter [ "linkGeneration" ] (
+            lib.concatStringsSep "\n" (
+              lib.mapAttrsToList (_key: agent: ''
+                rm -f ${lib.escapeShellArg agent.output}
+                ${lib.getExe' pkgs.coreutils "install"} -D -m 0444 \
+                  ${lib.escapeShellArg (toString agent.source)} \
+                  ${lib.escapeShellArg agent.output}
+              '') agentFiles
+            )
           )
         );
       };

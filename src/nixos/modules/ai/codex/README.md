@@ -25,6 +25,43 @@ clj.programs.codex.nono = {
 ```
 
 Configure Codex itself through the upstream `programs.codex` options.
+Additional local options under `clj.programs.codex` cover the nono launcher and
+custom subagents.
+
+## Custom agents
+
+`clj.programs.codex.agents` is the generic layer for arbitrary Codex custom
+subagents. Each attribute name becomes the agent name and is written to
+`$CODEX_HOME/agents/<name>.toml`.
+
+`clj.programs.codex.agentRoles` is a preset layer for the roles used by the
+shared implementation and review skills. The module supplies the role names,
+descriptions and developer instructions. Hosts supply only the model and
+reasoning effort.
+
+```nix
+clj.programs.codex.agentRoles = {
+  implementer = {
+    model = "implementation-model-id";
+    model_reasoning_effort = "high";
+  };
+  reviewer = {
+    model = "review-model-id";
+    model_reasoning_effort = "high";
+  };
+  reviewer-secondary = {
+    model = "secondary-review-model-id";
+    model_reasoning_effort = "high";
+  };
+};
+```
+
+`implementer` and `reviewer` require a model. `reviewer-secondary` is optional:
+leave its model null to omit the agent. Agent names cannot overlap between
+`agents` and `agentRoles`.
+
+The work and home modules can define the same roles with different models. The
+shared skills only refer to the role names.
 
 ## Launcher behavior
 
