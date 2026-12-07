@@ -1,0 +1,20 @@
+diff --git a/mods/copy-mode/main.js b/mods/copy-mode/main.js
+index b68140c..abea166 100644
+--- a/mods/copy-mode/main.js
++++ b/mods/copy-mode/main.js
+@@ -351,6 +351,15 @@ export default class CopyMode extends View {
+         if (sameCell(at, this.cursor) && offset === grid.offset) return;
+         break;
+       }
++      case "yank": {
++        // Copy without leaving copy mode: the tmux copy-pipe behavior.
++        run("terminal.copy");
++        this.mode = "move";
++        this.anchor = null;
++        const now = this.grid();
++        if (now) await this.renderCursor(now, now.offset);
++        return;
++      }
+       default:
+         this.finish(action);
+         return;

@@ -6,6 +6,7 @@ let
   featureImports = self.lib.mkMultiContextImports [
     "clj-devenv"
     "clj-codex"
+    "clj-herdr"
   ];
 in
 {

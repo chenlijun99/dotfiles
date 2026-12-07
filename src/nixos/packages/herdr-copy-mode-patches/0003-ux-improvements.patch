@@ -1,0 +1,1405 @@
+diff --git a/mods/copy-mode/main.js b/mods/copy-mode/main.js
+index 24a5269..28d91b5 100644
+--- a/mods/copy-mode/main.js
++++ b/mods/copy-mode/main.js
+@@ -1,9 +1,14 @@
+ import { View, div } from "gpui-kit";
+-import { closeOverlay, focused, hc, nextCommand, panes, props, run, terminals } from "herdr";
++import { closeOverlay, focused, hc, nextCommand, notify, openOverlay, panes, props, run, shared, terminalRows, terminals } from "herdr";
+ import { terminalText } from "./text.js";
+ import { transitions } from "./transitions.js";
+ 
+-const MAX_HISTORY_ROWS = 1000;
++const MAX_HISTORY_ROWS = 1_000_000;
++// Terminal text can change without moving the grid. Cache only a quick burst
++// of motions so repeated w/b/e keys avoid rebuilding the text model without
++// turning the view into a stale snapshot.
++const TEXT_CACHE_TTL_MS = 500;
++const INSERTION_KEYS = new Set(["i", "a", "I", "A", "o", "O", "c", "C", "s", "S", "R", "insert"]);
+ const shifted = { "4": "$", "6": "^", "[": "{", "]": "}" };
+ let session = 0;
+ 
+@@ -21,6 +26,7 @@ function sameCell(a, b) {
+ 
+ const clamp = (n, min, max) => Math.max(min, Math.min(n, max));
+ const sameGeometry = (a, b) => a.cols === b.cols && a.height === b.height && a.primary === b.primary;
++const sameTextView = (a, b) => sameGeometry(a, b) && a.total === b.total && a.offset === b.offset;
+ 
+ export default class CopyMode extends View {
+   init(_props, cx) {
+@@ -37,14 +43,18 @@ export default class CopyMode extends View {
+     this.terminal = terminal;
+     this.pane = pane;
+     this.queue = [];
++    this.searchQuery = "";
++    this.searchMode = null;
++    this.searchReference = null;
++    this.jumpPrefix = null;
++    this.lastJump = null;
++    this.textCache = null;
+     this.syncKey = `selection-sync-${++session}`;
+     cx.spawn(async () => {
+       while (!this.finished) {
+-        if (await nextCommand() === this.syncKey && !this.finished) {
+-          const acknowledge = this.acknowledge;
+-          this.acknowledge = null;
+-          acknowledge?.();
+-        }
++        const command = await nextCommand();
++        if (this.finished) return;
++        this.handleCommand(command, cx);
+       }
+     });
+     const scroll = this.scroll();
+@@ -102,10 +112,6 @@ export default class CopyMode extends View {
+     run("terminal.select", { terminal: this.terminal, at });
+   }
+ 
+-  adjust(direction) {
+-    run("terminal.adjust_selection", { terminal: this.terminal, direction });
+-  }
+-
+   scrollTo(offset) {
+     const scroll = this.scroll();
+     if (scroll && scroll.offset !== offset) {
+@@ -118,6 +124,7 @@ export default class CopyMode extends View {
+   cleanup() {
+     if (!this.terminal || this.finished) return;
+     this.finished = true;
++    this.textCache = null;
+     this.acknowledge?.();
+     run("terminal.clear_selection", { terminal: this.terminal });
+     // Restore from a known origin, even if Esc closed the popup with a native
+@@ -134,15 +141,43 @@ export default class CopyMode extends View {
+     this.cleanup();
+   }
+ 
+-  key(event, cx) {
++  handleCommand(command, cx) {
++    if (command === this.syncKey) {
++      const acknowledge = this.acknowledge;
++      this.acknowledge = null;
++      acknowledge?.();
++      return;
++    }
++    if (!["focus", "search", "search-back"].includes(command)) return;
++
++    const search = command !== "focus";
++    const searchMode = search ? this.searchMode ?? this.mode : null;
++    this.searchMode = null;
++    if (search) {
++      const query = shared("copy-mode-query");
++      this.searchQuery = typeof query === "string" ? query : "";
++      this.searchReference = null;
++    }
++    cx.notify();
++    // The closed search dialog restores focus to the copy overlay frame on its
++    // next host turn. Refocus this view only after that restoration has landed.
++    cx.timer.after(0, (timerCx) => {
++      if (this.finished) return;
++      this.handle?.focus();
++      timerCx.notify();
++      if (search) {
++        timerCx.spawn(async () => this.searchMove(command === "search" ? 1 : -1, searchMode));
++      }
++    });
++  }
++
++  paneGo(direction) {
+     if (this.finished) return;
+-    const { key: rawKey, modifiers } = event;
+-    const paneNav = modifiers.alt && !modifiers.control &&
+-      ["h", "j", "k", "l", "left", "right", "up", "down"].includes(rawKey);
+-    if (paneNav) return;
+-    cx.stop_propagation();
+-    const key = keyName(event);
+-    if (key == null) return;
++    this.finish("cancel");
++    run("pane.go", { direction });
++  }
++
++  enqueue(key, cx) {
+     this.queue.push(key);
+     if (this.draining) return;
+     this.draining = true;
+@@ -156,8 +191,19 @@ export default class CopyMode extends View {
+     });
+   }
+ 
++  key(event, cx) {
++    if (this.finished) return;
++    const { key: rawKey, modifiers } = event;
++    const paneNav = modifiers.alt && !modifiers.control &&
++      ["h", "j", "k", "l", "left", "right", "up", "down"].includes(rawKey);
++    if (paneNav) return;
++    cx.stop_propagation();
++    const key = keyName(event);
++    if (key == null) return;
++    this.enqueue(key, cx);
++  }
++
+   async readText(grid) {
+-    let adjusted = false;
+     const sameGrid = () => {
+       const now = this.grid();
+       return this.target() && now && sameGeometry(grid, now) && now.total === grid.total;
+@@ -175,109 +221,151 @@ export default class CopyMode extends View {
+         // whitespace-only rows even when the native grid has text cells there.
+         return { text: terminalText(text, grid.cols, grid.total, { first: grid.total - grid.height }) };
+       } else if (grid.primary && how === "history") {
+-        // History may return fewer rows than requested. Measure its bottom
+-        // against the live grid rather than keeping an endpoint from entry.
+-        this.adjust("end");
+-        adjusted = true;
+-        await this.flush();
+-        const last = this.selection()?.end.row;
+-        if (last != null && sameGrid()) {
+-          return { text: terminalText(text, grid.cols, grid.total, { last: text ? last : -1 }), adjusted };
+-        }
++        // hc trims the blank rows below the last text. Anchor the snapshot to
++        // that row without moving the native selection endpoint to measure it.
++        const last = text ? this.lastTextRow(grid) : -1;
++        if (last == null || !sameGrid()) return null;
++        return { text: terminalText(text, grid.cols, grid.total, { last }) };
+       }
+     } catch {
+       // A failed text read leaves the copy cursor where it was.
+     }
+-    return { adjusted };
++    return {};
+   }
+ 
+-  moveUp(distance, height) {
+-    for (; distance >= height; distance -= height) this.adjust("page_up");
+-    for (; distance > 0; distance--) this.adjust("up");
++  lastTextRow(grid) {
++    const first = Math.max(0, grid.total - grid.height - MAX_HISTORY_ROWS);
++    for (let end = grid.total - 1; end >= first; end -= 128) {
++      const from = Math.max(first, end - 127);
++      const snapshot = terminalRows(this.terminal, from, end - from + 1);
++      if (!snapshot || snapshot.total !== grid.total) return null;
++      for (let row = snapshot.rows.length - 1; row >= 0; row--) {
++        if (snapshot.rows[row].cells.some(({ text }) => text.trim())) return Math.min(grid.total - 1, from + row);
++      }
++    }
++    return null;
+   }
+ 
+-  async renderCursor(grid, offset) {
+-    const cursor = this.cursor;
+-    if (this.mode === "move") {
+-      this.select(cursor);
+-      this.scrollTo(offset);
+-      await this.flush();
+-      return;
++  clock() {
++    return Date.now();
++  }
++
++  invalidateTextCache() {
++    this.textCache = null;
++  }
++
++  async textForMotion(grid) {
++    const cache = this.textCache;
++    if (cache && sameTextView(cache.grid, grid) && this.clock() - cache.readAt < TEXT_CACHE_TTL_MS) {
++      return { text: cache.text };
+     }
+-    const anchor = this.anchor;
+-    const line = this.mode === "line";
+-    let [start, end] = anchor.row >= cursor.row ? [anchor, cursor] : [cursor, anchor];
+-    if (line) {
+-      start = { row: start.row, col: grid.cols - 1 };
+-      end = { row: end.row, col: 0 };
++    this.invalidateTextCache();
++    const snapshot = await this.readText(grid);
++    if (snapshot?.text) {
++      const now = this.grid();
++      if (this.target() && now && sameTextView(grid, now)) {
++        this.textCache = { grid: { ...grid }, text: snapshot.text, readAt: this.clock() };
++      }
+     }
++    return snapshot;
++  }
+ 
+-    // Native `down` skips blank rows; build from the lower cell on screen.
+-    // A backwards native range still represents the same logical visual anchor.
+-    const selection = this.selection();
+-    const reuse = sameCell(selection?.start, start) && selection.end.row >= end.row;
+-    const from = reuse ? selection.end : start;
+-    if (!reuse) this.select(start);
+-    this.moveUp(from.row - end.row, grid.height);
+-    const edge = end.col === 0 || end.col === grid.cols - 1;
+-    if (edge && from.col !== end.col) this.adjust(end.col ? "line_end" : "line_start");
+-    await this.flush();
+-    if (!this.selection()) return;
+-    if (!edge && from.col !== end.col && !await this.seekColumn(end, start, grid) && this.target()) {
+-      // An unoccupied cell can only be selected directly, not reached by
+-      // native left/right. For a same-row range, try making it the fixed end.
+-      if (start.row === end.row) {
+-        this.select(end);
+-        await this.flush();
+-        if (!await this.seekColumn(start, end, grid) && this.target()) {
+-          this.select(start);
+-          await this.flush();
+-        }
+-      } else {
+-        const row = this.text?.row(end.row);
+-        // A trailing padded cell includes the same text as the right edge.
+-        // Use the last column for ranges through padding, not the next row.
+-        this.select(start);
+-        this.moveUp(start.row - end.row, grid.height);
+-        if (row && end.col > (row.at(-1)?.col ?? -1)) this.adjust("line_end");
+-        await this.flush();
+-      }
++  offsetFor(grid, row, center = false) {
++    let offset = center ? row - Math.floor(grid.height / 2) : grid.offset;
++    if (!center) {
++      if (row < offset) offset = row;
++      else if (row >= offset + grid.height) offset = row - grid.height + 1;
+     }
+-    if (this.target() && this.scrollTo(offset)) await this.flush();
++    return clamp(offset, 0, Math.max(0, grid.total - grid.height));
+   }
+ 
+-  async seekColumn(target, fixed, grid) {
+-    if (target.col === 0 || target.col === grid.cols - 1) {
+-      if (this.selection()?.end.row !== target.row) return false;
+-      this.adjust(target.col ? "line_end" : "line_start");
+-      await this.flush();
+-      return true;
++  offsetForMatch(grid, match) {
++    const span = match.end.row - match.start.row + 1;
++    if (span >= grid.height) return clamp(match.start.row, 0, grid.total - grid.height);
++    return clamp(match.start.row - Math.floor((grid.height - span) / 2), 0, grid.total - grid.height);
++  }
++
++  async jumpTo(ch, dir) {
++    const char = ch === "space" ? " " : ch;
++    if ([...char].length !== 1) return;
++    const grid = this.grid();
++    if (!grid) return;
++    this.invalidateTextCache();
++    const snapshot = await this.readText(grid);
++    if (!this.target()) return;
++    if (!snapshot?.text) {
++      notify({ title: "Copy mode", body: "Could not read terminal text.", level: "error" });
++      return;
+     }
+-    let previousDirection = 0;
+-    let reversed = false;
+-    for (let tries = 0; tries < grid.cols && this.target(); tries++) {
+-      const at = this.selection()?.end;
+-      if (sameCell(at, target)) return true;
+-      if (!at || at.row !== target.row) return false;
+-      const dir = target.col > at.col ? 1 : -1;
+-      if (previousDirection && dir !== previousDirection) {
+-        if (reversed) return false;
+-        reversed = true;
+-      }
+-      previousDirection = dir;
+-      const low = Math.min(at.col, target.col);
+-      const high = Math.max(at.col, target.col);
+-      // Count only nonblank cells for the first batch. Ghostty may skip
+-      // implicit blank cells but not occupied characters.
+-      const row = this.text?.row(target.row);
+-      const count = row?.filter(({ col, kind }) => kind && (dir > 0 ? col > low && col <= high : col >= low && col < high)).length ?? 0;
+-      for (let i = 0; i < Math.max(1, count); i++) this.adjust(dir > 0 ? "right" : "left");
++    this.text = snapshot.text;
++    const cell = this.text.findChar(this.cursor, char, dir);
++    if (!cell) return;
++    this.cursor = cell;
++    this.lastJump = { char, dir };
++    await this.renderCursor(this.offsetFor(grid, this.cursor.row));
++  }
++
++  async searchMove(dir, mode = this.mode) {
++    if (!this.searchQuery) return;
++    const grid = this.grid();
++    if (!grid) return;
++    this.invalidateTextCache();
++    const snapshot = await this.readText(grid);
++    if (!this.target()) return;
++    if (!snapshot?.text) {
++      this.searchReference = null;
++      notify({ title: "Copy mode", body: "Could not read terminal text.", level: "error" });
++      return;
++    }
++    this.text = snapshot.text;
++    const match = this.text.search(this.searchQuery, this.searchReference ?? this.cursor, dir);
++    if (!match) {
++      notify({ title: "Copy mode", body: `No match: ${this.searchQuery}`, level: "info" });
++      return;
++    }
++    this.searchReference = match.start;
++    this.mode = mode;
++    if (mode === "move") {
++      this.anchor = null;
++      this.cursor = match.start;
++    } else {
++      this.anchor = match.start;
++      this.cursor = match.end;
++    }
++    // Keep the complete match visible. The native selection is also the move
++    // cursor until the next render collapses it back to one cell.
++    run("terminal.select", { terminal: this.terminal, at: match.start, to: match.end });
++    await this.flush();
++    if (this.scrollTo(this.offsetForMatch(grid, match))) await this.flush();
++  }
++
++  openSearch(command) {
++    this.searchMode = this.mode;
++    openOverlay({
++      mod: "copy-mode-search",
++      kind: "dialog",
++      modal: true,
++      width: 560,
++      height: 176,
++      props: {
++        command: `copy-mode.${command}`,
++        focusCommand: "copy-mode.focus",
++        backward: command === "search-back",
++      },
++    });
++  }
++
++  async renderCursor(offset) {
++    if (this.mode === "move") {
++      this.select(this.cursor);
++      this.scrollTo(offset);
++      await this.flush();
++    } else {
++      const selection = { terminal: this.terminal, at: this.anchor, to: this.cursor };
++      if (this.mode === "line") selection.mode = "line";
++      run("terminal.select", selection);
+       await this.flush();
+-      const moved = this.selection();
+-      if (!moved || !sameCell(moved.start, fixed) || sameCell(moved.end, at) || moved.end.row !== target.row) return false;
+-      if ((moved.end.col - target.col) * dir > 0 && count <= 1) return false;
+     }
+-    return false;
+   }
+ 
+   async apply(key) {
+@@ -290,17 +378,99 @@ export default class CopyMode extends View {
+       this.finish("cancel");
+       return;
+     }
++    if (key !== "n" && key !== "N") this.searchReference = null;
++    if (key === "escape") {
++      this.prefix = null;
++      this.jumpPrefix = null;
++      if (this.mode === "visual" || this.mode === "line") {
++        this.anchor = null;
++        this.mode = "move";
++        this.invalidateTextCache();
++        await this.renderCursor(grid.offset);
++        return;
++      }
++      this.finish("cancel");
++      return;
++    }
++    if (this.jumpPrefix) {
++      const direction = this.jumpPrefix === "f" ? 1 : -1;
++      this.jumpPrefix = null;
++      this.prefix = null;
++      this.invalidateTextCache();
++      await this.jumpTo(key, direction);
++      return;
++    }
++    if (key === "f" || key === "F") {
++      this.prefix = null;
++      this.invalidateTextCache();
++      this.jumpPrefix = key;
++      return;
++    }
++    if (key === ";" || key === ",") {
++      this.prefix = null;
++      this.invalidateTextCache();
++      if (this.lastJump) {
++        const direction = key === ";" ? this.lastJump.dir : -this.lastJump.dir;
++        await this.jumpTo(this.lastJump.char, direction);
++      }
++      return;
++    }
++    if (key === "n" || key === "N") {
++      this.prefix = null;
++      this.invalidateTextCache();
++      await this.searchMove(key === "n" ? 1 : -1);
++      return;
++    }
++    if (key === "/") {
++      this.prefix = null;
++      this.invalidateTextCache();
++      this.openSearch("search");
++      return;
++    }
++    if (key === "?") {
++      this.prefix = null;
++      this.invalidateTextCache();
++      this.openSearch("search-back");
++      return;
++    }
++    if (this.prefix === "g") {
++      this.prefix = null;
++      this.invalidateTextCache();
++      if (key !== "g") return;
++    } else if (key === "g") {
++      this.prefix = "g";
++      this.invalidateTextCache();
++      return;
++    }
++    if ((this.mode === "visual" || this.mode === "line") && key === "o" && this.anchor) {
++      this.prefix = null;
++      this.invalidateTextCache();
++      const anchor = this.anchor;
++      this.anchor = this.cursor;
++      this.cursor = anchor;
++      await this.renderCursor(grid.offset);
++      return;
++    }
++    const objectPrefix = (this.mode === "visual" || this.mode === "line") && (key === "i" || key === "a");
++    if (!objectPrefix && INSERTION_KEYS.has(key)) {
++      this.finish("cancel");
++      return;
++    }
+     const table = transitions[this.mode];
+     const objectKey = this.prefix && this.prefix + key;
+     this.prefix = null;
+     if (objectKey && Object.hasOwn(table, objectKey) && table[objectKey][1] === "object") key = objectKey;
+     if (!Object.hasOwn(table, key)) return;
+     const [mode, action, direction] = table[key];
++    const previousMode = this.mode;
+     if (action === "prefix") {
++      this.invalidateTextCache();
+       this.prefix = direction;
+       return;
+     }
++    if (action !== "text" && action !== "object") this.invalidateTextCache();
+     if (action !== "object") this.mode = mode;
++    if ((action === "text" || action === "object") && mode !== previousMode) this.invalidateTextCache();
+     const at = this.cursor;
+     let offset = grid.offset;
+     switch (action) {
+@@ -310,7 +480,7 @@ export default class CopyMode extends View {
+         break;
+       case "text":
+       case "object": {
+-        const snapshot = await this.readText(grid);
++        const snapshot = await this.textForMotion(grid);
+         if (!this.target()) return;
+         const now = this.grid();
+         if (!now || !sameGeometry(grid, now)) {
+@@ -324,13 +494,14 @@ export default class CopyMode extends View {
+             this.mode = mode;
+             this.anchor = range.start;
+             this.cursor = range.end;
+-          } else if (!snapshot?.adjusted) return;
++          } else {
++            return;
++          }
+         } else {
+           const next = this.text?.motion(at, direction);
+           if (next) this.cursor = next;
+-          else if (!snapshot?.adjusted) return;
++          else return;
+         }
+-        // A history probe moved the native endpoint even if there was no match.
+         break;
+       }
+       case "move": {
+@@ -361,7 +532,7 @@ export default class CopyMode extends View {
+         this.mode = "move";
+         this.anchor = null;
+         const now = this.grid();
+-        if (now) await this.renderCursor(now, now.offset);
++        if (now) await this.renderCursor(now.offset);
+         return;
+       }
+       default:
+@@ -374,7 +545,7 @@ export default class CopyMode extends View {
+       this.cursor = { ...this.cursor, row: clamp(this.cursor.row, min, max) };
+     }
+     offset = clamp(offset, this.cursor.row - grid.height + 1, this.cursor.row);
+-    await this.renderCursor(grid, clamp(offset, 0, grid.total - grid.height));
++    await this.renderCursor(clamp(offset, 0, grid.total - grid.height));
+   }
+ 
+   finish(action) {
+@@ -387,7 +558,14 @@ export default class CopyMode extends View {
+   render() {
+     const root = div().id("copy-mode").w(0).h(0);
+     return this.handle
+-      ? root.track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx))
++      ? root
++        .track_focus(this.handle)
++        .on_action("copy-mode.escape", (_event, cx) => this.enqueue("escape", cx))
++        .on_action("copy-mode.pane-left", () => this.paneGo("left"))
++        .on_action("copy-mode.pane-down", () => this.paneGo("down"))
++        .on_action("copy-mode.pane-up", () => this.paneGo("up"))
++        .on_action("copy-mode.pane-right", () => this.paneGo("right"))
++        .on_key_down((event, cx) => this.key(event, cx))
+       : root;
+   }
+ }
+diff --git a/mods/copy-mode/text.js b/mods/copy-mode/text.js
+index 23e575a..861e035 100644
+--- a/mods/copy-mode/text.js
++++ b/mods/copy-mode/text.js
+@@ -234,6 +234,42 @@ export function terminalText(text, cols, total, bounds) {
+       if (!found) return null;
+       return Object.hasOwn(found, "selection") ? found.selection : found;
+     },
++    findChar(at, ch, dir) {
++      const stream = streams.find(({ firstRow, lastRow }) =>
++        at.row >= first + firstRow && at.row <= first + lastRow);
++      if (!stream) return null;
++      let best = null;
++      for (const cell of stream.cells) {
++        const atCell = point(cell);
++        if (atCell.row !== at.row) continue;
++        if (dir > 0 ? atCell.col <= at.col : atCell.col >= at.col) continue;
++        if (stream.line[cell.index] !== ch) continue;
++        if (!best || (dir > 0 ? atCell.col < best.col : atCell.col > best.col)) best = atCell;
++      }
++      return best;
++    },
++    search(query, at, dir) {
++      if (!query) return null;
++      const q = query.toLowerCase();
++      const cursor = rank(at);
++      const matches = [];
++      for (const { line, cells } of streams) {
++        const lower = line.toLowerCase();
++        let from = 0;
++        while (true) {
++          const index = lower.indexOf(q, from);
++          if (index < 0) break;
++          const startCell = cells.find((cell) => cell.index >= index);
++          const endCell = cells.findLast((cell) => cell.index < index + q.length);
++          if (startCell && endCell) matches.push({ start: point(startCell), end: point(endCell) });
++          from = index + Math.max(1, q.length);
++        }
++      }
++      matches.sort((a, b) => rank(a.start) - rank(b.start));
++      if (!matches.length) return null;
++      if (dir > 0) return matches.find((match) => rank(match.start) > cursor) ?? matches[0];
++      return matches.findLast((match) => rank(match.start) < cursor) ?? matches.at(-1);
++    },
+     motion(at, key) {
+       const row = physicalRow(at.row);
+       if (!row) return null;
+diff --git a/scripts/ux.test.mjs b/scripts/ux.test.mjs
+new file mode 100644
+index 0000000..3eb1f4a
+--- /dev/null
++++ b/scripts/ux.test.mjs
+@@ -0,0 +1,770 @@
++import assert from "node:assert/strict";
++import { registerHooks } from "node:module";
++import test from "node:test";
++import { terminalText } from "../mods/copy-mode/text.js";
++
++const herdr = `
++  export const hc = (...args) => globalThis.readScreen(...args);
++  export const run = (...args) => globalThis.desktopCommand?.(...args);
++  export const closeOverlay = (...args) => globalThis.desktopCommand?.("closeOverlay", ...args);
++  export const notify = (...args) => globalThis.desktopCommand?.("notify", ...args);
++  export const openOverlay = (...args) => globalThis.desktopCommand?.("openOverlay", ...args);
++  export const shared = () => globalThis.sharedQuery;
++  export const terminalRows = (...args) => globalThis.readRows?.(...args);
++  export const focused = () => globalThis.herdrFocused?.();
++  export const nextCommand = () => globalThis.herdrNextCommand?.() ?? new Promise(() => {});
++  export const panes = () => globalThis.herdrPanes?.() ?? [];
++  export const props = () => globalThis.herdrProps?.();
++  export const terminals = () => globalThis.herdrTerminals?.() ?? [];
++`;
++const hooks = registerHooks({
++  resolve(specifier, context, next) {
++    const source = { herdr, "gpui-kit": "export class View {}; export const div = () => globalThis.divFactory?.();" }[specifier];
++    return source
++      ? { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true }
++      : next(specifier, context);
++  },
++});
++const { default: CopyMode } = await import("../mods/copy-mode/main.js");
++hooks.deregister();
++
++const at = (row, col) => ({ row, col });
++const text = (value, cols = 80, total = 1) => terminalText(value, cols, total, { first: 0 });
++const gridFromScroll = (scroll, cols = 20) =>
++  ({ cols, height: scroll.len, total: scroll.total, offset: scroll.offset, primary: false });
++
++function followSelection(scroll, row) {
++  if (row < scroll.offset) scroll.offset = row;
++  else if (row >= scroll.offset + scroll.len) scroll.offset = row - scroll.len + 1;
++}
++
++function view(overrides = {}) {
++  const grid = overrides.grid ?? { cols: 80, height: 1, total: 1, offset: 0, primary: false };
++  return Object.assign(new CopyMode(), {
++    terminal: "t1",
++    mode: "move",
++    searchMode: null,
++    cursor: at(0, 0),
++    anchor: null,
++    entryGrid: null,
++    grid: () => grid,
++    target: () => true,
++    selection: () => ({ start: overrides.cursor ?? at(0, 0), end: at(0, 0) }),
++    flush: async () => {},
++    scrollTo: () => {},
++    renderCursor: async () => {},
++    ...overrides,
++  });
++}
++
++test("copy mode root wires the contextual actions", async () => {
++  const calls = [];
++  const root = {};
++  for (const method of ["id", "w", "h", "track_focus", "on_action", "on_key_down"]) {
++    root[method] = (...args) => {
++      calls.push([method, ...args]);
++      return root;
++    };
++  }
++  globalThis.divFactory = () => root;
++  try {
++    const subject = view({ handle: {} });
++    assert.equal(subject.render(), root);
++    assert.deepEqual(
++      calls.filter(([method]) => method === "on_action").map(([, action]) => action),
++      [
++        "copy-mode.escape",
++        "copy-mode.pane-left",
++        "copy-mode.pane-down",
++        "copy-mode.pane-up",
++        "copy-mode.pane-right",
++      ],
++    );
++    const actions = calls.filter(([method]) => method === "on_action");
++    assert.ok(actions.every(([, , handler]) => typeof handler === "function"));
++
++    const applied = [];
++    let spawned;
++    subject.ready = Promise.resolve();
++    subject.queue = [];
++    subject.apply = async (key) => applied.push(key);
++    actions.find(([, action]) => action === "copy-mode.escape")[2]({}, {
++      spawn(body) {
++        spawned = body();
++        return spawned;
++      },
++    });
++    assert.deepEqual(subject.queue, ["escape"]);
++    await spawned;
++    assert.deepEqual(applied, ["escape"]);
++    assert.deepEqual(subject.queue, []);
++  } finally {
++    delete globalThis.divFactory;
++  }
++});
++
++test("character jumps search the current row and repeat in both directions", async () => {
++  const model = text("a-b-a-b\nc-b-c-b");
++  const subject = view({ readText: async () => ({ text: model }) });
++
++  await subject.apply("f");
++  await subject.apply("b");
++  assert.deepEqual(subject.cursor, at(0, 2));
++
++  await subject.apply(";");
++  assert.deepEqual(subject.cursor, at(0, 6));
++
++  await subject.apply(",");
++  assert.deepEqual(subject.cursor, at(0, 2));
++
++  subject.cursor = at(0, 7);
++  await subject.apply("F");
++  await subject.apply("b");
++  assert.deepEqual(subject.cursor, at(0, 6));
++});
++
++test("character jumps report an unreadable snapshot without moving", async () => {
++  const commands = [];
++  globalThis.desktopCommand = (...args) => commands.push(args);
++  const cursor = at(0, 3);
++  const subject = view({ readText: async () => ({}), cursor, lastJump: null });
++
++  await subject.jumpTo("x", 1);
++  assert.deepEqual(commands, [["notify", {
++    title: "Copy mode",
++    body: "Could not read terminal text.",
++    level: "error",
++  }]]);
++  assert.deepEqual(subject.cursor, cursor);
++  assert.equal(subject.lastJump, null);
++});
++
++test("insertion keys leave move mode while visual prefixes and o stay", async () => {
++  for (const key of ["i", "a", "I", "A", "o", "O", "c", "C", "s", "S", "R", "insert"]) {
++    const exits = [];
++    const subject = view({ finish: (action) => exits.push(action) });
++    await subject.apply(key);
++    assert.deepEqual(exits, ["cancel"], key);
++  }
++
++  const visual = view({ mode: "visual", cursor: at(0, 3), anchor: at(0, 1) });
++  await visual.apply("i");
++  assert.equal(visual.prefix, "i");
++  await visual.apply("a");
++  assert.equal(visual.prefix, "a");
++
++  await visual.apply("o");
++  assert.deepEqual(visual.anchor, at(0, 3));
++  assert.deepEqual(visual.cursor, at(0, 1));
++  assert.equal(visual.prefix, null);
++});
++
++test("escape from visual or line returns to move mode", async () => {
++  for (const mode of ["visual", "line"]) {
++    const renders = [];
++    let finished = 0;
++    const subject = view({
++      mode,
++      anchor: at(2, 3),
++      cursor: at(4, 5),
++      prefix: "a",
++      jumpPrefix: "f",
++      renderCursor: async (offset) => { renders.push(offset); },
++      finish: () => { finished++; },
++    });
++
++    await subject.apply("escape");
++    assert.equal(subject.mode, "move", mode);
++    assert.equal(subject.anchor, null, mode);
++    assert.equal(subject.prefix, null, mode);
++    assert.equal(subject.jumpPrefix, null, mode);
++    assert.deepEqual(renders, [0], mode);
++    assert.equal(finished, 0, mode);
++  }
++});
++
++test("escape in move mode leaves copy mode", async () => {
++  const exits = [];
++  const subject = view({
++    mode: "move",
++    prefix: "g",
++    jumpPrefix: "f",
++    finish: (action) => exits.push(action),
++  });
++
++  await subject.apply("escape");
++  assert.deepEqual(exits, ["cancel"]);
++  assert.equal(subject.prefix, null);
++  assert.equal(subject.jumpPrefix, null);
++});
++
++test("gg moves to the top only after a second g, while G stays at the bottom", async () => {
++  for (const mode of ["move", "visual", "line"]) {
++    const grid = { cols: 20, height: 5, total: 12, offset: 3, primary: false };
++    let renders = 0;
++    const subject = view({
++      mode,
++      anchor: mode === "move" ? null : at(8, 7),
++      grid: () => grid,
++      cursor: at(8, 7),
++      renderCursor: async () => { renders++; },
++    });
++
++    await subject.apply("g");
++    assert.deepEqual(subject.cursor, at(8, 7), mode);
++    assert.equal(subject.prefix, "g", mode);
++    assert.equal(renders, 0, mode);
++
++    await subject.apply("g");
++    assert.deepEqual(subject.cursor, at(0, 7), mode);
++    assert.equal(subject.prefix, null, mode);
++    assert.equal(renders, 1, mode);
++
++    subject.cursor = at(6, 3);
++    await subject.apply("g");
++    await subject.apply("l");
++    assert.deepEqual(subject.cursor, at(6, 3), mode);
++    assert.equal(subject.prefix, null, mode);
++    assert.equal(renders, 1, mode);
++
++    subject.cursor = at(2, 4);
++    await subject.apply("G");
++    assert.deepEqual(subject.cursor, at(11, 4), mode);
++  }
++});
++
++test("visual and line ranges use one direct terminal.select with no relative scroll", async () => {
++  const cases = [
++    {
++      mode: "visual",
++      anchor: at(2, 70),
++      cursor: at(1, 0),
++      expected: { terminal: "t1", at: at(2, 70), to: at(1, 0) },
++    },
++    {
++      mode: "line",
++      anchor: at(3, 40),
++      cursor: at(1, 3),
++      expected: { terminal: "t1", at: at(3, 40), to: at(1, 3), mode: "line" },
++    },
++  ];
++
++  for (const { mode, anchor, cursor, expected } of cases) {
++    const commands = [];
++    let flushes = 0;
++    let scrolls = 0;
++    globalThis.desktopCommand = (...args) => commands.push(args);
++    const subject = view({
++      mode,
++      anchor,
++      cursor,
++      renderCursor: CopyMode.prototype.renderCursor,
++      flush: async () => { flushes++; },
++      scrollTo: () => { scrolls++; },
++    });
++
++    await subject.renderCursor(0);
++    assert.deepEqual(commands, [["terminal.select", expected]], mode);
++    assert.equal(flushes, 1, mode);
++    assert.equal(scrolls, 0, mode);
++  }
++});
++
++test("visual and line e/b leave viewport follow to terminal.select", async () => {
++  const lines = Array.from({ length: 20 }, (_, row) => row === 13 ? "alpha beta gamma" : `row ${row}`).join("\n");
++  const model = text(lines, 20, 20);
++
++  for (const mode of ["visual", "line"]) {
++    const scroll = { offset: 3, len: 10, total: 20 };
++    const commands = [];
++    let flushes = 0;
++    let scrolls = 0;
++    globalThis.desktopCommand = (name, args) => {
++      commands.push([name, args]);
++      if (name === "terminal.select" && args.to) followSelection(scroll, args.to.row);
++    };
++    const subject = view({
++      mode,
++      anchor: at(8, 0),
++      cursor: at(13, 0),
++      grid: () => gridFromScroll(scroll),
++      renderCursor: CopyMode.prototype.renderCursor,
++      readText: async () => ({ text: model }),
++      flush: async () => { flushes++; },
++      scrollTo: () => { scrolls++; },
++    });
++
++    await subject.apply("e");
++    await subject.apply("b");
++    assert.equal(scrolls, 0, mode);
++    assert.equal(flushes, 2, mode);
++    assert.equal(scroll.offset, 4, mode);
++    assert.equal(commands.length, 2, mode);
++    assert.ok(commands.every(([name]) => name === "terminal.select"), mode);
++    assert.ok(commands.every(([, args]) => args.to.row === 13), mode);
++    assert.equal(commands.some(([, args]) => args.mode === "line"), mode === "line");
++  }
++});
++
++test("move mode keeps its explicit relative scroll after terminal.select", async () => {
++  const scroll = { offset: 3, len: 10, total: 20 };
++  const events = [];
++  globalThis.desktopCommand = (name, args) => {
++    events.push([name, args]);
++    if (name === "terminal.scroll") scroll.offset += args.lines;
++  };
++  const subject = view({
++    mode: "move",
++    cursor: at(13, 2),
++    scroll: () => scroll,
++    renderCursor: CopyMode.prototype.renderCursor,
++    scrollTo: CopyMode.prototype.scrollTo,
++    flush: async () => { events.push(["flush"]); },
++  });
++
++  await subject.renderCursor(4);
++  assert.deepEqual(events, [
++    ["terminal.select", { terminal: "t1", at: at(13, 2) }],
++    ["terminal.scroll", { terminal: "t1", lines: 1 }],
++    ["flush"],
++  ]);
++  assert.equal(scroll.offset, 4);
++});
++
++test("visual e/b updates reuse text and issue only direct selection commands", async () => {
++  const grid = { cols: 20, height: 5, total: 10, offset: 0, primary: false };
++  const commands = [];
++  let reads = 0;
++  let flushes = 0;
++  let scrolls = 0;
++  const model = text("alpha beta gamma");
++  globalThis.desktopCommand = (...args) => commands.push(args);
++  const subject = view({
++    mode: "visual",
++    anchor: at(0, 0),
++    cursor: at(0, 0),
++    grid: () => grid,
++    renderCursor: CopyMode.prototype.renderCursor,
++    clock: () => 100,
++    readText: async () => {
++      reads++;
++      return { text: model };
++    },
++    flush: async () => { flushes++; },
++    scrollTo: () => { scrolls++; },
++  });
++
++  await subject.apply("e");
++  await subject.apply("b");
++  assert.equal(reads, 1);
++  assert.equal(flushes, 2);
++  assert.equal(scrolls, 0);
++  assert.deepEqual(commands, [
++    ["terminal.select", { terminal: "t1", at: at(0, 0), to: at(0, 4) }],
++    ["terminal.select", { terminal: "t1", at: at(0, 0), to: at(0, 0) }],
++  ]);
++});
++
++test("text motion cache reuses one snapshot across e, b and w", async () => {
++  const grid = { cols: 20, height: 5, total: 10, offset: 0, primary: false };
++  const model = text("alpha beta gamma");
++  let reads = 0;
++  const subject = view({
++    grid: () => grid,
++    clock: () => 100,
++    readText: async () => {
++      reads++;
++      return { text: model };
++    },
++  });
++
++  await subject.apply("e");
++  await subject.apply("b");
++  await subject.apply("w");
++  assert.equal(reads, 1);
++  assert.equal(subject.text, model);
++});
++
++test("text motion cache invalidates on viewport changes", async () => {
++  const changes = [
++    ["columns", (grid) => { grid.cols++; }],
++    ["height", (grid) => { grid.height++; }],
++    ["total", (grid) => { grid.total++; }],
++    ["offset", (grid) => { grid.offset++; }],
++  ];
++
++  for (const [name, change] of changes) {
++    const grid = { cols: 20, height: 5, total: 10, offset: 0, primary: false };
++    let reads = 0;
++    const subject = view({
++      grid: () => grid,
++      clock: () => 100,
++      readText: async () => {
++        reads++;
++        return { text: text("alpha beta") };
++      },
++    });
++
++    await subject.apply("e");
++    change(grid);
++    await subject.apply("b");
++    assert.equal(reads, 2, name);
++  }
++});
++
++test("text motion cache invalidates on non-text motions, mode changes and expiry", async () => {
++  const grid = { cols: 20, height: 5, total: 10, offset: 0, primary: false };
++  let now = 100;
++  let reads = 0;
++  const subject = view({
++    grid: () => grid,
++    clock: () => now,
++    readText: async () => {
++      reads++;
++      return { text: text("alpha beta gamma") };
++    },
++  });
++
++  await subject.apply("e");
++  await subject.apply("h");
++  await subject.apply("w");
++  assert.equal(reads, 2);
++
++  await subject.apply("v");
++  await subject.apply("e");
++  assert.equal(reads, 3);
++
++  now += 5_000;
++  await subject.apply("b");
++  assert.equal(reads, 4);
++});
++
++test("search bypasses the text motion cache", async () => {
++  const grid = { cols: 20, height: 5, total: 10, offset: 0, primary: false };
++  let reads = 0;
++  globalThis.desktopCommand = () => {};
++  const subject = view({
++    grid: () => grid,
++    clock: () => 100,
++    searchQuery: "needle",
++    textCache: { grid: { ...grid }, text: text("old needle"), readAt: 100 },
++    readText: async () => {
++      reads++;
++      return { text: text("new needle") };
++    },
++  });
++
++  await subject.searchMove(1);
++  assert.equal(reads, 1);
++  assert.equal(subject.mode, "move");
++  assert.equal(subject.anchor, null);
++  assert.deepEqual(subject.cursor, at(0, 4));
++});
++
++test("pane navigation leaves close and propagation to Herdr", () => {
++  for (const key of ["h", "j", "k", "l", "left", "right", "up", "down"]) {
++    let finished = 0;
++    let stopped = 0;
++    let spawned = 0;
++    const subject = view({
++      queue: [],
++      finish: () => { finished++; },
++    });
++    const cx = {
++      stopPropagation: () => { stopped++; },
++      spawn: () => { spawned++; },
++    };
++    const event = {
++      key,
++      key_char: key.length === 1 ? key : undefined,
++      modifiers: { alt: true, control: false, platform: false, shift: false },
++    };
++
++    subject.key(event, cx);
++    assert.equal(finished, 0, key);
++    assert.equal(stopped, 0, key);
++    assert.equal(spawned, 0, key);
++    assert.deepEqual(subject.queue, [], key);
++  }
++});
++
++test("pane navigation closes copy mode before pane.go", () => {
++  const events = [];
++  globalThis.desktopCommand = (...args) => events.push(args);
++  const subject = view({
++    finish: (action) => events.push(["finish", action]),
++  });
++
++  subject.paneGo("right");
++  assert.deepEqual(events, [
++    ["finish", "cancel"],
++    ["pane.go", { direction: "right" }],
++  ]);
++
++  subject.finished = true;
++  subject.paneGo("right");
++  assert.deepEqual(events, [
++    ["finish", "cancel"],
++    ["pane.go", { direction: "right" }],
++  ]);
++});
++
++test("search commands refocus copy mode after dialog focus restoration", async () => {
++  const calls = [];
++  const timers = [];
++  let spawned;
++  globalThis.sharedQuery = "needle";
++  const subject = view({
++    handle: { focus: () => calls.push("focus") },
++    searchMode: "line",
++    searchMove: async (dir, mode) => calls.push(["search", dir, mode]),
++  });
++  const cx = {
++    notify: () => calls.push("notify"),
++    timer: {
++      after: (ms, callback) => {
++        timers.push({ ms, callback });
++      },
++    },
++  };
++
++  subject.searchMode = "line";
++  subject.handleCommand("focus", cx);
++  assert.equal(timers[0].ms, 0);
++  assert.equal(subject.searchMode, null);
++  assert.deepEqual(calls, ["notify"]);
++
++  const timerCx = {
++    notify: () => calls.push("timer-notify"),
++    spawn: (body) => {
++      spawned = body(timerCx);
++      return spawned;
++    },
++  };
++  await timers.shift().callback(timerCx);
++  assert.deepEqual(calls, ["notify", "focus", "timer-notify"]);
++
++  subject.searchMode = "line";
++  subject.handleCommand("search", cx);
++  assert.equal(timers[0].ms, 0);
++  assert.equal(subject.searchMode, null);
++  await timers.shift().callback(timerCx);
++  await spawned;
++  assert.deepEqual(calls, ["notify", "focus", "timer-notify", "notify", "focus", "timer-notify", ["search", 1, "line"]]);
++  assert.equal(subject.searchQuery, "needle");
++  assert.equal(subject.searchMode, null);
++  assert.equal(subject.searchReference, null);
++});
++
++test("move-mode search highlights the whole match without entering visual mode", async () => {
++  const model = text("zero needle one NEEDLE two needle");
++  const commands = [];
++  globalThis.desktopCommand = (...args) => commands.push(args);
++  const subject = view({ readText: async () => ({ text: model }), searchQuery: "needle", cursor: at(0, 0) });
++
++  subject.openSearch("search");
++  assert.equal(subject.searchMode, "move");
++  assert.deepEqual(commands.pop(), ["openOverlay", {
++    mod: "copy-mode-search",
++    kind: "dialog",
++    modal: true,
++    width: 560,
++    height: 176,
++    props: {
++      command: "copy-mode.search",
++      focusCommand: "copy-mode.focus",
++      backward: false,
++    },
++  }]);
++
++  await subject.searchMove(1, subject.searchMode);
++  assert.equal(subject.mode, "move");
++  assert.equal(subject.anchor, null);
++  assert.deepEqual(subject.cursor, at(0, 5));
++  assert.deepEqual(commands.pop(), ["terminal.select", {
++    terminal: "t1",
++    at: at(0, 5),
++    to: at(0, 10),
++  }]);
++
++  await subject.apply("n");
++  assert.equal(subject.mode, "move");
++  assert.equal(subject.anchor, null);
++  assert.deepEqual(subject.cursor, at(0, 16));
++
++  await subject.apply("N");
++  assert.equal(subject.mode, "move");
++  assert.equal(subject.anchor, null);
++  assert.deepEqual(subject.cursor, at(0, 5));
++});
++
++test("search started in visual or line mode preserves that mode", async () => {
++  const model = text("zero needle one NEEDLE two needle");
++
++  for (const mode of ["visual", "line"]) {
++    const commands = [];
++    globalThis.desktopCommand = (...args) => commands.push(args);
++    const subject = view({
++      mode,
++      anchor: at(0, 0),
++      cursor: at(0, 0),
++      readText: async () => ({ text: model }),
++      searchQuery: "needle",
++    });
++
++    subject.openSearch("search");
++    assert.equal(subject.searchMode, mode);
++    commands.length = 0;
++
++    await subject.searchMove(1, subject.searchMode);
++    assert.equal(subject.mode, mode);
++    assert.deepEqual(subject.anchor, at(0, 5));
++    assert.deepEqual(subject.cursor, at(0, 10));
++    assert.deepEqual(commands.pop(), ["terminal.select", {
++      terminal: "t1",
++      at: at(0, 5),
++      to: at(0, 10),
++    }]);
++
++    await subject.apply("n");
++    assert.equal(subject.mode, mode);
++    assert.deepEqual(subject.anchor, at(0, 16));
++    assert.deepEqual(subject.cursor, at(0, 21));
++
++    await subject.apply("N");
++    assert.equal(subject.mode, mode);
++    assert.deepEqual(subject.anchor, at(0, 5));
++    assert.deepEqual(subject.cursor, at(0, 10));
++  }
++});
++
++test("search centers from the post-select viewport offset", async () => {
++  const lines = Array.from({ length: 20 }, (_, row) => row === 13 ? "needle" : `row ${row}`).join("\n");
++  const scroll = { offset: 3, len: 10, total: 20 };
++  const events = [];
++  globalThis.desktopCommand = (name, args) => {
++    events.push([name, args]);
++    if (name === "terminal.select" && args.to) followSelection(scroll, args.to.row);
++    if (name === "terminal.scroll") scroll.offset += args.lines;
++  };
++  const subject = view({
++    grid: () => gridFromScroll(scroll),
++    scroll: () => scroll,
++    scrollTo: CopyMode.prototype.scrollTo,
++    readText: async () => ({ text: text(lines, 20, 20) }),
++    searchQuery: "needle",
++    flush: async () => { events.push(["flush"]); },
++  });
++
++  await subject.searchMove(1);
++  assert.deepEqual(events, [
++    ["terminal.select", { terminal: "t1", at: at(13, 0), to: at(13, 5) }],
++    ["flush"],
++    ["terminal.scroll", { terminal: "t1", lines: 5 }],
++    ["flush"],
++  ]);
++  assert.equal(scroll.offset, 9);
++});
++
++test("search reports no match without moving the selection", async () => {
++  const commands = [];
++  globalThis.desktopCommand = (...args) => commands.push(args);
++  const cursor = at(4, 7);
++  const subject = view({ readText: async () => ({ text: text("nothing here") }), searchQuery: "absent", cursor });
++
++  await subject.searchMove(1);
++  assert.deepEqual(commands, [["notify", {
++    title: "Copy mode",
++    body: "No match: absent",
++    level: "info",
++  }]]);
++  assert.deepEqual(subject.cursor, cursor);
++  assert.equal(subject.mode, "move");
++});
++
++test("search reports an unreadable snapshot instead of no match", async () => {
++  const commands = [];
++  globalThis.desktopCommand = (...args) => commands.push(args);
++  const subject = view({
++    readText: async () => ({}),
++    searchQuery: "needle",
++    searchReference: at(0, 2),
++  });
++
++  await subject.searchMove(1);
++  assert.deepEqual(commands, [["notify", {
++    title: "Copy mode",
++    body: "Could not read terminal text.",
++    level: "error",
++  }]]);
++  assert.equal(subject.searchReference, null);
++});
++
++test("search scrolls a wrapped match fully into view", async () => {
++  const model = text("01234567alpha beta tail", 8, 10);
++  const grid = { cols: 8, height: 2, total: 10, offset: 0, primary: false };
++  let scrolled;
++  const subject = view({
++    mode: "visual",
++    anchor: at(0, 0),
++    grid: () => grid,
++    readText: async () => ({ text: model }),
++    scrollTo: (offset) => { scrolled = offset; },
++    searchQuery: "alpha beta",
++  });
++
++  await subject.searchMove(1);
++  assert.deepEqual(subject.anchor, at(1, 0));
++  assert.deepEqual(subject.cursor, at(2, 1));
++  assert.equal(scrolled, 1);
++  assert.ok(subject.anchor.row >= scrolled);
++  assert.ok(subject.cursor.row < scrolled + grid.height);
++});
++
++test("history text aligns to the last occupied row without moving the selection", async () => {
++  const grid = { cols: 20, height: 10, total: 30, offset: 0, primary: true };
++  const lines = Array.from({ length: 28 }, (_, row) => `line${row}`).join("\n");
++  let adjusted = false;
++  globalThis.readScreen = async (args) => {
++    assert.deepEqual(args, ["read", "t1", "--json", "--lines", "20"]);
++    return { code: 0, stdout: JSON.stringify({ how: "history", text: lines }) };
++  };
++  globalThis.readRows = (terminal, from, count) => {
++    assert.equal(terminal, "t1");
++    assert.deepEqual([from, count], [0, 30]);
++    return {
++      total: 30,
++      rows: Array.from({ length: 30 }, (_, row) => ({
++        cells: row === 27 ? [{ text: "line27", wide: false }] : [{ text: "", wide: false }],
++        wrapped: false,
++      })),
++    };
++  };
++  const subject = view({
++    grid: () => grid,
++    adjust: () => { adjusted = true; },
++  });
++
++  const snapshot = await subject.readText(grid);
++  assert.equal(adjusted, false);
++  assert.deepEqual(snapshot.text.row(27).map(({ col }) => col), [0, 1, 2, 3, 4, 5]);
++  assert.deepEqual(snapshot.text.row(28), []);
++});
++
++test("history alignment rejects a stale row snapshot", async () => {
++  const grid = { cols: 20, height: 10, total: 30, offset: 0, primary: true };
++  globalThis.readScreen = async () => ({
++    code: 0,
++    stdout: JSON.stringify({ how: "history", text: "line0\nline1" }),
++  });
++  globalThis.readRows = () => ({
++    total: 31,
++    rows: Array.from({ length: 30 }, () => ({
++      cells: [{ text: "", wide: false }],
++      wrapped: false,
++    })),
++  });
++  const subject = view({ grid: () => grid });
++
++  assert.equal(await subject.readText(grid), null);
++});
+diff --git a/scripts/word-end.test.mjs b/scripts/word-end.test.mjs
+index 55b26c5..3d23293 100644
+--- a/scripts/word-end.test.mjs
++++ b/scripts/word-end.test.mjs
+@@ -7,6 +7,10 @@ const herdr = `
+   export const hc = (...args) => globalThis.readScreen(...args);
+   export const run = (...args) => globalThis.desktopCommand?.(...args);
+   export const closeOverlay = (...args) => globalThis.desktopCommand?.("closeOverlay", ...args);
++  export const notify = (...args) => globalThis.desktopCommand?.("notify", ...args);
++  export const openOverlay = (...args) => globalThis.desktopCommand?.("openOverlay", ...args);
++  export const shared = () => globalThis.sharedQuery;
++  export const terminalRows = (...args) => globalThis.readRows?.(...args);
+   export let focused, nextCommand, panes, props, terminals;
+ `;
+ const hooks = registerHooks({
+@@ -80,14 +84,12 @@ test("screen rows stay aligned when the native grid counts trailing chrome as te
+   assert.deepEqual(view.anchor, cursor);
+ });
+ 
+-test("visual objects replace the anchor without copying until explicit yank", async () => {
++test("visual objects replace the anchor, and yank returns to move mode", async () => {
+   const cursor = { row: 0, col: 2 };
+   const view = await screen(cursor, 1, "seek here\n  (https://example.test), tail");
+   const calls = [];
+   view.renderCursor = () => calls.push(["render", view.anchor, view.cursor]);
+   globalThis.desktopCommand = (...args) => calls.push(args);
+-  for (const key of ["a", "u"]) await view.apply(key);
+-  assert.deepEqual(calls, []);
+   for (const key of ["V", "a", "u"]) await view.apply(key);
+   const range = ["render", { row: 1, col: 3 }, { row: 1, col: 22 }];
+   assert.deepEqual(calls.pop(), range);
+@@ -95,5 +97,5 @@ test("visual objects replace the anchor without copying until explicit yank", as
+   for (const key of ["a", "x", "u"]) await view.apply(key);
+   assert.deepEqual(calls, [["render", cursor, cursor]]);
+   await view.apply("y");
+-  assert.deepEqual(calls.slice(1), [["terminal.copy"], ["terminal.clear_selection", { terminal: "t1" }], ["closeOverlay", undefined]]);
++  assert.deepEqual(calls.slice(1), [["terminal.copy"], ["render", null, { row: 1, col: 22 }]]);
+ });

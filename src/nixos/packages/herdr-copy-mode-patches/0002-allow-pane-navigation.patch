@@ -1,0 +1,18 @@
+diff --git a/mods/copy-mode/main.js b/mods/copy-mode/main.js
+index b68140c..01d6c4e 100644
+--- a/mods/copy-mode/main.js
++++ b/mods/copy-mode/main.js
+@@ -135,8 +135,12 @@ export default class CopyMode extends View {
+   }
+ 
+   key(event, cx) {
+-    cx.stop_propagation();
+     if (this.finished) return;
++    const { key: rawKey, modifiers } = event;
++    const paneNav = modifiers.alt && !modifiers.control &&
++      ["h", "j", "k", "l", "left", "right", "up", "down"].includes(rawKey);
++    if (paneNav) return;
++    cx.stop_propagation();
+     const key = keyName(event);
+     if (key == null) return;
+     this.queue.push(key);
