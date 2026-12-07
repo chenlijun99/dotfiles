@@ -159,6 +159,14 @@
       },
       "edge": "bottom",
       "align": "end"
+    },
+    {
+      "id": "focus-history",
+      "content": {
+        "mod": "focus-history"
+      },
+      "edge": "bottom",
+      "align": "end"
     }
   ]
 }

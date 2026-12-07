@@ -50,6 +50,8 @@
           "herdr-app/mods/copy-mode".source = "${copyMode}/copy-mode";
           "herdr-app/mods/copy-mode-search".source =
             config.lib.clj.linkDotfile "src/config/herdr-app/mods/copy-mode-search";
+          "herdr-app/mods/focus-history".source =
+            config.lib.clj.linkDotfile "src/config/herdr-app/mods/focus-history";
           "herdr-app/mods/session-views".source =
             config.lib.clj.linkDotfile "src/config/herdr-app/mods/session-views";
           "herdr-app/mods/tabs-nopanel".source =

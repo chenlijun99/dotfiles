@@ -36,8 +36,21 @@
     "ctrl-pageup": "tab.prev",
     "ctrl-tab": "tab.next",
     "ctrl-shift-tab": "tab.prev",
+    "ctrl-shift-left": {
+      "command": "tab.move",
+      "args": { "by": -1 }
+    },
+    "ctrl-shift-right": {
+      "command": "tab.move",
+      "args": { "by": 1 }
+    },
     "alt-]": "tab.next",
     "alt-[": "tab.prev",
+    "alt-a c": "tab.new",
+    "alt-a $": "pane.split:right",
+    "alt-a \"": "pane.split:down",
+    "alt-a l": "focus-history.last-pane",
+    "alt-a shift-l": "focus-history.last-space",
     "ctrl-shift-pagedown": "space.next",
     "ctrl-shift-pageup": "space.prev",
     "alt-down": "agent.next",
