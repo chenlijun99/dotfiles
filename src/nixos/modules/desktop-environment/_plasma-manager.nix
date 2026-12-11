@@ -114,7 +114,7 @@
       "services/Ghostty.desktop"._launch = "Meta+Ctrl+3";
       "services/clj_multiscreenshot.desktop"._launch = "Print";
       "services/clj_reset_kde_desktop"._launch = "Meta+Shift+R";
-      "services/clj_switch_to_ghostty.desktop"._launch = "Meta+3";
+      "services/clj_switch_to_herdr.desktop"._launch = "Meta+3";
       "services/clj_switch_to_dolphin.desktop"._launch = "Meta+1";
       "services/clj_switch_to_firefox.desktop"._launch = "Meta+2";
       "services/clj_switch_to_keepassxc.desktop"._launch = "Meta+4";

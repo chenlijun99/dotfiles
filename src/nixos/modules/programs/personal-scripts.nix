@@ -25,8 +25,8 @@
         ".local/share/applications/clj_switch_to_firefox.desktop" = {
           source = config.lib.clj.linkDotfile "./src/local/share/applications/clj_switch_to_firefox.desktop";
         };
-        ".local/share/applications/clj_switch_to_ghostty.desktop" = {
-          source = config.lib.clj.linkDotfile "./src/local/share/applications/clj_switch_to_ghostty.desktop";
+        ".local/share/applications/clj_switch_to_herdr.desktop" = {
+          source = config.lib.clj.linkDotfile "./src/local/share/applications/clj_switch_to_herdr.desktop";
         };
         ".local/share/applications/clj_switch_to_keepassxc.desktop" = {
           source = config.lib.clj.linkDotfile "./src/local/share/applications/clj_switch_to_keepassxc.desktop";

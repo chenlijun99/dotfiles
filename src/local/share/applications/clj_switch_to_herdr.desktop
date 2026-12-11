@@ -1,8 +1,8 @@
 #!/usr/bin/env xdg-open
 [Desktop Entry]
-Name=Switch to Ghostty
+Name=Switch to Herdr
 TryExec=clj_win_cycle_or_launch
-Exec=clj_win_cycle_or_launch ghostty
+Exec=clj_win_cycle_or_launch herdr-app
 Type=Application
-Icon=Ghostty
+Icon=herdr-app
 StartupNotify=false
