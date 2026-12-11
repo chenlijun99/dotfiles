@@ -25,7 +25,6 @@
       ...
     }:
     let
-      herdrDesktop = pkgs.callPackage ../../packages/herdr-desktop.nix { };
       copyMode = pkgs.callPackage ../../packages/herdr-copy-mode.nix { };
     in
     {
@@ -34,9 +33,9 @@
       };
 
       config = lib.mkIf config.clj.programs.herdr.enable {
-        home.packages = [
-          herdrDesktop
-          pkgs.herdr-core
+        home.packages = with pkgs; [
+          herdr-desktop
+          herdr-core
         ];
 
         # These files are live preferences. In editable dotfiles mode,
