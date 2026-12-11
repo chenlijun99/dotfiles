@@ -98,12 +98,16 @@ function zvm_after_lazy_keybindings() {
 # Configure ohmyzsh tmux plugin
 # I just use it to autostart into tmux.
 #
-ZSH_TMUX_AUTOSTART=true
-# Autostart tmux unless DISABLE_TMUX_AUTOSTART is true
-# I set DISABLE_TMUX_AUTOSTART in Konsole terminal, so that when I open
-# Konsole inside Dolphin, that terminal doesn't have Tmux.
-if [ "$DISABLE_TMUX_AUTOSTART" != "true" ]
-then
+# Herdr Desktop terminals are already managed by herdr-core, which exports
+# HC_TERMINAL_ID. Starting tmux there would nest a second multiplexer and hide
+# Herdr's panes. Set the variable in both branches so an inherited value from
+# the launching shell cannot re-enable autostart.
+#
+# I set DISABLE_TMUX_AUTOSTART in Konsole, so that when I open Konsole inside
+# Dolphin, that terminal doesn't have tmux.
+if [[ "$DISABLE_TMUX_AUTOSTART" == "true" || -n "$TMUX" || -n "$HC_TERMINAL_ID" ]]; then
+    export ZSH_TMUX_AUTOSTART=false
+else
     export ZSH_TMUX_AUTOSTART=true
 fi
 export ZSH_TMUX_FIXTERM=true
