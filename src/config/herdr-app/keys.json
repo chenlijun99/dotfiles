@@ -49,8 +49,6 @@
     "alt-a c": "tab.new",
     "alt-a $": "pane.split:right",
     "alt-a \"": "pane.split:down",
-    "alt-a l": "focus-history.last-pane",
-    "alt-a shift-l": "focus-history.last-space",
     "ctrl-shift-pagedown": "space.next",
     "ctrl-shift-pageup": "space.prev",
     "alt-down": "agent.next",
@@ -73,11 +71,15 @@
     "f2": "tab.rename",
     "shift-f2": "space.rename"
   },
-  "terminal": {
-    "alt-a [": "mod.open:copy-mode",
+  "layout:personal": {
+    "alt-a l": "focus-history.last-pane",
+    "alt-a shift-l": "focus-history.last-space",
     "alt-m": "session-views.activate-main",
     "alt-n": "session-views.activate-nvim",
-    "alt-s": "session-views.activate-shell",
+    "alt-s": "session-views.activate-shell"
+  },
+  "terminal": {
+    "alt-a [": "mod.open:copy-mode",
     "ctrl-backspace": "send:\u0017",
     "ctrl-left": "send:\u001bb",
     "ctrl-right": "send:\u001bf",
