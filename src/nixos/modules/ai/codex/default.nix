@@ -331,10 +331,15 @@
               "project-name"
               "thread-title"
             ];
+            theme = lib.mkDefault "gruvbox-dark";
             # Save some money...
             auto_recap = lib.mkDefault false;
-            # Use terminal scrollback (makes working in tmux nicer)
-            fullscreen_transcript = lib.mkDefault false;
+            # ~Use terminal scrollback (makes working in tmux nicer)~
+            # Now I use the codex TUI to benefit from `collapse_turn_details`.
+            # See https://github.com/openai/codex/issues/18396
+            # `<leader> [` select mode is pretty good. Close to tmux copy-mode.
+            fullscreen_transcript = lib.mkDefault true;
+            collapse_turn_details = lib.mkDefault true;
           };
           features = {
             # Enable hooks
