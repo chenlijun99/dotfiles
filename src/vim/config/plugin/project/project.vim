@@ -65,6 +65,21 @@ local function load_nvim_lua_files()
 	end
 end
 
+local function is_codex_editor_buffer()
+	local path = vim.api.nvim_buf_get_name(0)
+	if path:find("/.codex/editor/", 1, true) then
+		return true
+	end
+
+	local codex_home = vim.env.CODEX_HOME
+	if not codex_home or codex_home == "" then
+		return false
+	end
+
+	local editor_dir = vim.fs.normalize(codex_home) .. "/editor/"
+	return path:find(editor_dir, 1, true) == 1
+end
+
 -- Automatically find project root once at startup. Re-rooting happens
 -- manually.
 vim.api.nvim_create_autocmd("VimEnter", {
@@ -73,7 +88,12 @@ vim.api.nvim_create_autocmd("VimEnter", {
 		{ clear = true }
 	),
 	callback = function()
-		vim.cmd("Rooter")
+		-- Codex's draft is outside the project. This leads vim-rooter's non-project
+        -- fallback change the cwd to the draft's directory. Not what I want.
+        -- When editing a prompt, I want Vim's cwd to be in the project.
+		if not is_codex_editor_buffer() then
+			vim.cmd("Rooter")
+		end
 		load_nvim_lua_files()
 	end,
 })
