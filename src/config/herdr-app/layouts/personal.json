@@ -102,6 +102,17 @@
       },
       "edge": "bottom",
       "align": "end"
+    },
+    {
+      "id": "pomodoro-controller",
+      "content": {
+        "mod": "pomodoro",
+        "props": {
+          "controller": true
+        }
+      },
+      "edge": "bottom",
+      "align": "end"
     }
   ]
 }
