@@ -1,4 +1,5 @@
-- In most cases, describe final state of the change, not the journey of getting there. Keep code, tests, documentation, and commit messages focused on the final result; include discarded approaches only when they explain a relevant tradeoff or compatibility requirement. For example, avoid “uses X instead of Y” when Y was merely considered and discarded during implementation.
+- Describe final state of the change, not the journey of getting there. Keep code, tests, documentation, and commit messages focused on the final result; include discarded approaches only when they explain a relevant tradeoff or compatibility requirement. For example, avoid “uses X instead of Y” when Y was merely considered and discarded during implementation.
+  - Similarly, don't introduce backward compatibility logic or migration logic when changing existing code, unless it is clear from the context that they are required or the user specifically asks for them.
 - When I tell you to address comments, please be critical and mindful. Act on the ones that you deem to be highly reasonable. Push back on wrong/debatable ones.
 - When writing markdown documents, avoid markdown tables unless explicitly told to use it. They are not so easy to properly maintain by hand.
 
