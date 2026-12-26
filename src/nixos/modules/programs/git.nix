@@ -17,6 +17,8 @@
             git
             git-lfs
             gh
+            # Git uses less as default pager
+            less
           ];
           file = {
             ".gitconfig" = {

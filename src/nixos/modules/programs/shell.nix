@@ -142,6 +142,8 @@ in
             zsh
             bashInteractive
             starship
+            # The fzf Zsh bindings call awk
+            gawk
           ];
 
           file = {

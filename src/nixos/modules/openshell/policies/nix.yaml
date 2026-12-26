@@ -1,0 +1,15 @@
+network_policies:
+  nix_cache:
+    name: Nix binary cache
+    binaries: [{ path: "/**" }]
+    endpoints:
+      - host: cache.nixos.org
+        port: 443
+        protocol: rest
+        access: read-only
+        enforcement: enforce
+      - host: devenv.cachix.org
+        port: 443
+        protocol: rest
+        access: read-only
+        enforcement: enforce

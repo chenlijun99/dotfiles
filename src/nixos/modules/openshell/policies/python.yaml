@@ -1,0 +1,18 @@
+network_policies:
+  python_packages:
+    name: Python package downloads
+    binaries: [{ path: "/**" }]
+    endpoints:
+      - host: pypi.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/simple/**" }
+          - allow: { method: GET, path: "/pypi/**" }
+      - host: files.pythonhosted.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/packages/**" }

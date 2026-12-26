@@ -1,0 +1,12 @@
+network_policies:
+  gradle_distribution:
+    name: Gradle distributions
+    binaries: [{ path: "/**" }]
+    endpoints:
+      - host: services.gradle.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/distributions/**" }
+          - allow: { method: HEAD, path: "/distributions/**" }

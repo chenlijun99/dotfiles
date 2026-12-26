@@ -34,6 +34,8 @@ if has('nvim-0.10')
 --   - In tmux (>= 3.3, which supports OSC52 passthrough): use passthrough
 --     so OSC52 writes reach the terminal directly.
 --   - In SSH without tmux: send OSC52 writes directly over the SSH TTY.
+--   - On Linux without a desktop display (e.g., in remote herdr pane): send
+--     OSC52 writes to the terminal.
 --   - Local without tmux: use the default clipboard provider (e.g. wl-copy
 --     on Wayland, pbcopy on macOS), which supports reads safely.
 --
@@ -45,8 +47,9 @@ local in_tmux = vim.env.TERM_PROGRAM == "tmux"
 local tmux_version = in_tmux and vim.env.TERM_PROGRAM_VERSION:gsub("%D", "") or "0"
 local tmux_has_passthrough = tmux_version >= "33"
 
--- Apply copy-only OSC52 clipboard when in tmux (via passthrough) or SSH.
-if in_tmux and tmux_has_passthrough or vim.env.SSH_TTY then
+local without_display = not in_tmux and vim.fn.has("linux") == 1
+  and not (vim.env.WAYLAND_DISPLAY or vim.env.DISPLAY)
+if in_tmux and tmux_has_passthrough or vim.env.SSH_TTY or without_display then
    -- Paste reads from vim's internal unnamed register only.
    -- To paste from the system clipboard, use terminal paste: "Ctrl-Shift-v".
    local function paste()
@@ -118,7 +121,7 @@ augroup END
 " While the performance problems that I suffered don't seem to be related to
 " shell setting, it seems that to many this setting indeed causes performance
 " problem. See
-" 
+"
 " * Fugitive: https://github.com/tpope/vim-fugitive/issues/1492
 " * nvim-tree: https://github.com/kyazdani42/nvim-tree.lua#performance-issues
 "
@@ -184,9 +187,9 @@ colorscheme gruvbox
 " NOTE: this works okay-ish since I use the same colorscheme on my terminal
 " and on Neovim.
 "
-" Update: No, let's comment it out. I don't work well this way, it's too 
+" Update: No, let's comment it out. I don't work well this way, it's too
 " distracting.
-" 
+"
 " highlight Normal guibg=NONE ctermbg=NONE
 " highlight NormalNC guibg=NONE ctermbg=NONE
 
@@ -199,7 +202,7 @@ colorscheme gruvbox
 " highlight Pmenu ctermbg=NONE ctermfg=NONE guibg=NONE
 " highlight FloatBorder ctermbg=NONE ctermfg=NONE guibg=NONE
 " highlight NormalFloat ctermbg=NONE ctermfg=NONE guibg=NONE
-" highlight TabLine ctermbg=None ctermfg=None guibg=None 
+" highlight TabLine ctermbg=None ctermfg=None guibg=None
 
 
 set t_Co=256
@@ -224,7 +227,7 @@ set foldnestmax=5
 " Vim's default undo dir is relative to CWD, which I don't want.
 " Need to keep undo files from Vim and Neovim separate because they are incompatible.
 if !has('nvim')
-	let s:undo_dir = $HOME . "/.local/share/nvim/undo-vim" 
+	let s:undo_dir = $HOME . "/.local/share/nvim/undo-vim"
 	if !isdirectory(s:undo_dir)
 		call system("mkdir " . s:undo_dir)
 	endif
@@ -247,5 +250,5 @@ set list listchars=tab:\▸\
 
 set fileencodings=ucs-bom,utf-8,default,latin,gb18030,gbk,gk2312
 
-" set modeline 
+" set modeline
 " vim: foldlevel=0 foldmethod=marker

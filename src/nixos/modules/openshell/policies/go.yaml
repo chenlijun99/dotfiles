@@ -1,0 +1,18 @@
+network_policies:
+  go_modules:
+    name: Go module downloads
+    binaries: [{ path: "/**" }]
+    endpoints:
+      - host: proxy.golang.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/**/@v/*" }
+      # The Go proxy redirects large module archives to this bucket.
+      - host: storage.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/proxy-golang-org-prod/*.zip" }
