@@ -235,3 +235,21 @@ openshell sandbox exec dev --no-tty --no-login-shell -- hc server restart --fres
   names. Public download rules use `/**` to match any executable. They still
   restrict hosts, methods and paths. Include `github.yaml` for GitHub-backed
   Nix inputs and release downloads. Attach providers separately.
+
+## Known issues
+
+### Ctrl+C fails to cancel an unknown command in zsh
+
+In OpenShell 0.1.12, if you type an unknown command and press Ctrl+C
+before you press Enter, the command can stay on the line.
+Use Ctrl+U to clear the line.
+
+`zsh-syntax-highlighting` checks unknown commands in a subshell. When it exits,
+[OpenShell returns `EPERM`](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-sandbox/src/linux/child_seccomp.rs#L279-L282)
+for the process group check `kill(-pgrp, 0)`.
+[zsh 5.9.2 expects `ESRCH`](https://github.com/zsh-users/zsh/blob/zsh-5.9.2/Src/jobs.c#L543-L553)
+to detect that the group is gone. The terminal keeps the old foreground
+process group, so zsh does not receive SIGINT.
+
+The [upstream job control discussion](https://github.com/ai-openshell/openshell/issues/5148#issuecomment-7637666910)
+covers the same restriction on signal 0 probes.
