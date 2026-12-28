@@ -6,14 +6,12 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # Flake-parts for dendritic structure
-    flake-parts.url = "github:hercules-ci/flake-parts";
+    flake-parts = {
+      url = "github:hercules-ci/flake-parts";
+      inputs.nixpkgs-lib.follows = "nixpkgs";
+    };
     # Auto-import all modules
     import-tree.url = "github:vic/import-tree";
-    # Darwin support
-    nix-darwin = {
-      url = "github:nix-darwin/nix-darwin/master";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     # Home Manager
     home-manager = {
       url = "github:nix-community/home-manager";
@@ -25,11 +23,16 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # Impermanence - manage persistent state on ephemeral systems
-    impermanence.url = "github:nix-community/impermanence";
-    # Hardware optimizations
-    nixos-hardware.url = "github:NixOS/nixos-hardware/master";
+    impermanence = {
+      url = "github:nix-community/impermanence";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.home-manager.follows = "home-manager";
+    };
     # NUR for community packages (e.g., WeChat)
-    nur.url = "github:nix-community/NUR";
+    nur = {
+      url = "github:nix-community/NUR";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     plasma-manager = {
       url = "github:nix-community/plasma-manager";
       inputs.nixpkgs.follows = "nixpkgs";
